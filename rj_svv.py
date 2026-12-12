@@ -80,6 +80,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "hydrogen",
         "krnl",
         "vegax",
+        "zam",
+        "delt",
     ],
     "launch_delay_sec": 5.0,
     "force_stop_before_join": True,
@@ -469,7 +471,7 @@ class AndroidExecutor:
         if proc.returncode != 0 or not proc.stdout:
             return ""
         match = re.search(
-            r"com\.applisto\.appcloner\.name=([^\n}]+?)(?:,\s*(?:[a-zA-Z0-9_]+\.)|\s*}|\s*$)",
+            r"com\.applisto\.appcloner\.name\s*[=:]\s*([^\n}]+?)(?:,\s*(?:[a-zA-Z0-9_]+\.)|\s*}|\s*$)",
             proc.stdout,
         )
         if match:
