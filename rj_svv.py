@@ -563,7 +563,7 @@ class AndroidExecutor:
         return None
 
     def read_logged_cookie(self, package: str) -> str:
-        """Read current .ROBLOSECURITY cookie from a tab's NativeCookieStorage or WebView DB (Root)."""
+        """Read current .ROBLOSECURITY cookie from NativeCookieStorage or WebView DB+WAL (Root)."""
         if self.resolved_mode != "root":
             return ""
         data_dir = self._find_data_dir(package)
@@ -577,20 +577,39 @@ class AndroidExecutor:
 
         db_path = self._find_cookie_db_path(package)
         if db_path:
-            tmp_fd, tmp_path = tempfile.mkstemp(prefix="rbx_read_", suffix=".db")
-            os.close(tmp_fd)
-            try:
+            with tempfile.TemporaryDirectory(prefix="rbx_read_") as tmp_dir:
+                tmp_db = os.path.join(tmp_dir, "Cookies")
+                q_db = shlex.quote(db_path)
+                q_dir = shlex.quote(tmp_dir)
                 cp_out = self.run(
-                    f"cp {shlex.quote(db_path)} {shlex.quote(tmp_path)} && chmod 666 {shlex.quote(tmp_path)}"
+                    f"cp {q_db} {q_dir}/Cookies && "
+                    f"(cp {q_db}-wal {q_dir}/Cookies-wal 2>/dev/null || true) && "
+                    f"(cp {q_db}-shm {q_dir}/Cookies-shm 2>/dev/null || true) && "
+                    f"chmod 666 {q_dir}/*"
                 )
                 if cp_out.returncode == 0:
-                    return read_cookie_from_sqlite(tmp_path)
-            finally:
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
+                    ck = read_cookie_from_sqlite(tmp_db)
+                    if ck:
+                        return ck
         return ""
+
+    def read_app_storage_user(self, package: str) -> tuple[int | None, str]:
+        """Fallback: read cached UserId/Username from Roblox appStorage.json if present (Root)."""
+        if self.resolved_mode != "root":
+            return None, ""
+        data_dir = self._find_data_dir(package)
+        if not data_dir:
+            return None, ""
+        q_files = shlex.quote(f"{data_dir}/files")
+        cmd = (
+            f"for f in {q_files}/appData/LocalStorage/appStorage.json "
+            f"{q_files}/AppStorage.json; do "
+            'if [ -f "$f" ]; then cat "$f"; break; fi; done'
+        )
+        proc = self.run(cmd)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None, ""
+        return parse_app_storage_user(proc.stdout)
 
     def inject_roblox_cookie(self, package: str, cookie: str) -> tuple[bool, str]:
         """
@@ -808,6 +827,20 @@ def read_cookie_from_native_xml(xml_text: str) -> str:
         if child.tag == "string" and child.attrib.get("name") == ".ROBLOSECURITY":
             return (child.text or "").strip()
     return ""
+
+
+def parse_app_storage_user(raw_json: str) -> tuple[int | None, str]:
+    """Extract (user_id, username) from Roblox appStorage.json text if present."""
+    try:
+        data = json.loads(raw_json)
+    except ValueError:
+        return None, ""
+    if not isinstance(data, dict):
+        return None, ""
+    raw_uid = data.get("UserId") or data.get("userId")
+    uid = int(raw_uid) if str(raw_uid or "").isdigit() else None
+    uname = str(data.get("Username") or data.get("username") or "").strip()
+    return uid, uname
 
 
 def read_cookie_from_sqlite(db_path: str) -> str:
@@ -1442,10 +1475,16 @@ def _detect_accounts_for_found(
             ck = executor.read_logged_cookie(pkg)
             if ck:
                 try:
-                    live_uid, live_name, _ = verify_roblox_cookie(ck, timeout=4.0)
+                    live_uid, live_name, _ = verify_roblox_cookie(ck, timeout=6.0)
                     uid, uname = live_uid, live_name
                 except (ValueError, urllib.error.URLError):
                     pass
+            if not uname:
+                st_uid, st_name = executor.read_app_storage_user(pkg)
+                if st_name:
+                    uname = st_name
+                if st_uid and not uid:
+                    uid = st_uid
         entries.append(
             {
                 "package": pkg,
