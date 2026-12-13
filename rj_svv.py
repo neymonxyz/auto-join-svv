@@ -87,10 +87,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "force_stop_before_join": True,
     "post_stop_delay_sec": 1.5,
     "watchdog": {
-        "check_interval_sec": 15.0,
-        "startup_grace_sec": 45.0,
+        "check_interval_sec": 8.0,
+        "startup_grace_sec": 35.0,
         "rejoin_interval_sec": 0.0,  # 0 = disabled; >0 = periodic rejoin
-        "check_presence_api": False,
+        "check_presence_api": True,
+        "check_app_logs": True,
         "presence_offline_strikes": 2,
     },
     "tabs": [],
@@ -179,7 +180,20 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
         data = json.load(f)
     if not isinstance(data, dict):
         raise ValueError(f"Invalid config format in {path}: expected JSON object")
-    return deep_merge_defaults(data, DEFAULT_CONFIG)
+    old_wd = data.get("watchdog") if isinstance(data.get("watchdog"), dict) else {}
+    migrated = False
+    if "check_app_logs" not in old_wd:
+        # Upgrade v1 watchdog defaults (which had presence disabled and 15s interval)
+        old_wd["check_presence_api"] = True
+        old_wd["check_app_logs"] = True
+        if old_wd.get("check_interval_sec") == 15.0:
+            old_wd["check_interval_sec"] = 8.0
+        data["watchdog"] = old_wd
+        migrated = True
+    cfg = deep_merge_defaults(data, DEFAULT_CONFIG)
+    if migrated:
+        save_config(cfg, path)
+    return cfg
 
 
 def save_config(cfg: dict[str, Any], path: str = DEFAULT_CONFIG_PATH) -> None:
@@ -511,6 +525,36 @@ class AndroidExecutor:
                 if package in line and "grep" not in line:
                     return True
         return False
+
+    def check_tab_disconnect_log(self, package: str, min_mtime_unix: float) -> str | None:
+        """Inspect latest Roblox engine log file for disconnect errors newer than min_mtime_unix (Root)."""
+        if self.resolved_mode != "root":
+            return None
+        q_pkg = shlex.quote(package)
+        cmd = (
+            f"for d in /data/user/0/{q_pkg}/files/appData/logs /data/data/{q_pkg}/files/appData/logs "
+            f"/data/user/0/{q_pkg}/files/logs /data/data/{q_pkg}/files/logs "
+            f"/sdcard/Android/data/{q_pkg}/files/logs; do "
+            '[ -d "$d" ] && ls -1t "$d" 2>/dev/null | while IFS= read -r f; do '
+            '[ -f "$d/$f" ] && echo "$d/$f"; break; done; done | head -n 1'
+        )
+        path_proc = self.run(cmd)
+        if path_proc.returncode != 0:
+            return None
+        log_path = path_proc.stdout.strip().splitlines()[0].strip() if path_proc.stdout.strip() else ""
+        if not log_path:
+            return None
+
+        q_log = shlex.quote(log_path)
+        meta_proc = self.run(f"stat -c '%Y' {q_log} 2>/dev/null")
+        if meta_proc.returncode == 0 and meta_proc.stdout.strip().isdigit():
+            if int(meta_proc.stdout.strip()) <= int(min_mtime_unix):
+                return None
+
+        tail_proc = self.run(f"tail -n 80 {q_log} 2>/dev/null")
+        if tail_proc.returncode != 0 or not tail_proc.stdout:
+            return None
+        return detect_disconnect_in_log_text(tail_proc.stdout)
 
     def force_stop(self, package: str) -> tuple[bool, str]:
         proc = self.run(f"am force-stop {shlex.quote(package)}")
@@ -1111,6 +1155,29 @@ def gofile_download_file(
     os.replace(part_path, dest_path)
 
 
+DISCONNECT_LOG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"Client:Disconnect\b", re.I), "Client:Disconnect"),
+    (re.compile(r"Sending disconnect with reason", re.I), "disconnect reason"),
+    (re.compile(r"Connection lost\b", re.I), "Connection lost"),
+    (re.compile(r"Disconnected from (?:server|game)", re.I), "Disconnected from server"),
+    (
+        re.compile(r"ErrorPrompt.*(?:277|267|279|268|278|266|272|529|772|773|292)", re.I),
+        "ErrorPrompt disconnect",
+    ),
+    (re.compile(r"Lost connection to the game server", re.I), "Lost connection"),
+    (re.compile(r"Same account launched", re.I), "Same account launched"),
+    (re.compile(r"You were kicked from this experience", re.I), "Kicked from experience"),
+)
+
+
+def detect_disconnect_in_log_text(log_text: str) -> str | None:
+    """Return short reason string if Roblox log tail shows a disconnect/kick error."""
+    for pattern, reason in DISCONNECT_LOG_PATTERNS:
+        if pattern.search(log_text):
+            return reason
+    return None
+
+
 def fetch_roblox_presence(user_ids: list[int], timeout: float = 10.0) -> dict[int, int]:
     """
     Query Roblox public Presence API.
@@ -1224,51 +1291,127 @@ def stop_all_tabs(executor: AndroidExecutor, cfg: dict[str, Any]) -> None:
             log(f"Failed to stop {label}: {err}", "ERR")
 
 
+def _evaluate_tab_health(
+    executor: AndroidExecutor,
+    tab: dict[str, Any],
+    idx: int,
+    now_mono: float,
+    last_join_mono: float,
+    last_join_wall: float,
+    startup_grace: float,
+    rejoin_interval: float,
+    use_app_logs: bool,
+    use_presence: bool,
+    presence_map: dict[int, int],
+    ever_seen_ingame: dict[str, bool],
+    offline_strikes: dict[str, int],
+    offline_strikes_limit: int,
+) -> str | None:
+    """Check whether a tab crashed, disconnected, or reached scheduled rejoin. Returns reason or None."""
+    pkg = tab["package"]
+    label = format_tab_name(tab, idx)
+    since_join = now_mono - last_join_mono
+
+    if not executor.is_package_running(pkg):
+        return "tab bị crash / đã tắt"
+
+    if use_app_logs and since_join >= 10.0:
+        log_reason = executor.check_tab_disconnect_log(pkg, last_join_wall + 5.0)
+        if log_reason:
+            return f"dính lỗi disconnect ({log_reason})"
+
+    if rejoin_interval > 0 and since_join >= rejoin_interval:
+        return f"đến chu kỳ rejoin ({rejoin_interval:.0f}s)"
+
+    if use_presence and tab.get("user_id") and since_join >= startup_grace:
+        uid = int(tab["user_id"])
+        if uid in presence_map:
+            ptype = presence_map[uid]
+            if ptype == 2:
+                ever_seen_ingame[pkg] = True
+                offline_strikes[pkg] = 0
+            elif ptype == 1 or (ptype == 0 and ever_seen_ingame.get(pkg, False)):
+                offline_strikes[pkg] = offline_strikes.get(pkg, 0) + 1
+                state_name = "Online ngoài sảnh" if ptype == 1 else "Offline"
+                log(
+                    f"{label}: trạng thái={state_name} (không ở trong game), "
+                    f"lần {offline_strikes[pkg]}/{offline_strikes_limit}",
+                    "WARN",
+                )
+                if offline_strikes[pkg] >= offline_strikes_limit:
+                    return f"disconnect ({state_name} {offline_strikes_limit} lần)"
+    return None
+
+
 def watch_loop(executor: AndroidExecutor, cfg: dict[str, Any], join_on_start: bool = True) -> None:
-    """Monitor enabled tabs and automatically rejoin SVV on crash, timeout, or offline presence."""
+    """Continuously scan enabled tabs; force-stop and relaunch SVV on crash or disconnect."""
     tabs = get_enabled_tabs(cfg)
     if not tabs:
-        log("No enabled tabs found. Scan/select Roblox packages first.", "WARN")
+        log("Chưa chọn tab nào để theo dõi.", "WARN")
         return
 
     for tab in tabs:
         resolve_tab_svv(tab, cfg)  # Validate upfront before entering loop
 
+    # Try filling missing user_id upfront so Presence API disconnect detection works automatically
+    if executor.resolved_mode == "root":
+        for tab in tabs:
+            if not tab.get("user_id"):
+                st_uid, st_name = executor.read_app_storage_user(tab["package"])
+                if st_uid:
+                    tab["user_id"] = st_uid
+                if st_name and not tab.get("username"):
+                    tab["username"] = st_name
+
     wd = cfg.get("watchdog", {})
-    check_interval = max(3.0, float(wd.get("check_interval_sec", 15.0)))
-    startup_grace = max(5.0, float(wd.get("startup_grace_sec", 45.0)))
+    check_interval = max(3.0, float(wd.get("check_interval_sec", 8.0)))
+    startup_grace = max(5.0, float(wd.get("startup_grace_sec", 35.0)))
     rejoin_interval = max(0.0, float(wd.get("rejoin_interval_sec", 0.0)))
-    use_presence = bool(wd.get("check_presence_api", False))
+    use_presence = bool(wd.get("check_presence_api", True))
+    use_app_logs = bool(wd.get("check_app_logs", True))
     offline_strikes_limit = max(1, int(wd.get("presence_offline_strikes", 2)))
     launch_delay = max(0.0, float(cfg.get("launch_delay_sec", 5.0)))
+    post_stop_delay = max(0.5, float(cfg.get("post_stop_delay_sec", 1.5)))
 
-    last_join_ts: dict[str, float] = {}
+    last_join_mono: dict[str, float] = {}
+    last_join_wall: dict[str, float] = {}
+    ever_seen_ingame: dict[str, bool] = {}
     offline_strikes: dict[str, int] = {t["package"]: 0 for t in tabs}
 
     log(
-        f"Starting Auto-Rejoin Watchdog | mode={executor.resolved_mode} | "
-        f"tabs={len(tabs)} | check={check_interval:.0f}s | presence={use_presence}",
+        f"Bắt đầu Auto-Rejoin | mode={executor.resolved_mode} | "
+        f"tabs={len(tabs)} | quét={check_interval:.0f}s | presence={use_presence}",
         "INFO",
     )
-    print(Colors.fmt("Press Ctrl+C to stop watchdog and return.", Colors.DIM))
+    print(Colors.fmt("Nhấn Ctrl+C để dừng Auto-Rejoin và quay lại menu.", Colors.DIM))
 
+    now_mono = time.monotonic()
+    now_wall = time.time()
     if join_on_start:
         for idx, tab in enumerate(tabs):
-            if join_single_tab(executor, tab, cfg):
-                last_join_ts[tab["package"]] = time.monotonic()
+            pkg = tab["package"]
+            if executor.is_package_running(pkg):
+                last_join_mono[pkg] = now_mono - startup_grace
+                last_join_wall[pkg] = now_wall - startup_grace
             else:
-                last_join_ts[tab["package"]] = 0.0
-            if idx < len(tabs) - 1 and launch_delay > 0:
-                time.sleep(launch_delay)
+                if join_single_tab(executor, tab, cfg):
+                    last_join_mono[pkg] = time.monotonic()
+                    last_join_wall[pkg] = time.time()
+                else:
+                    last_join_mono[pkg] = 0.0
+                    last_join_wall[pkg] = 0.0
+                if idx < len(tabs) - 1 and launch_delay > 0:
+                    time.sleep(launch_delay)
     else:
-        now = time.monotonic()
         for tab in tabs:
-            last_join_ts[tab["package"]] = now
+            pkg = tab["package"]
+            last_join_mono[pkg] = now_mono
+            last_join_wall[pkg] = now_wall
 
     try:
         while True:
             time.sleep(check_interval)
-            now = time.monotonic()
+            now_mono = time.monotonic()
 
             presence_map: dict[int, int] = {}
             if use_presence:
@@ -1277,44 +1420,47 @@ def watch_loop(executor: AndroidExecutor, cfg: dict[str, Any], join_on_start: bo
                     try:
                         presence_map = fetch_roblox_presence(uids)
                     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-                        log(f"Presence API check skipped ({exc})", "WARN")
+                        log(f"Bỏ qua check Presence API ({exc})", "WARN")
 
+            rejoined_any = False
             for idx, tab in enumerate(tabs, 1):
                 pkg = tab["package"]
                 label = format_tab_name(tab, idx)
-                since_join = now - last_join_ts.get(pkg, 0.0)
-                reason: str | None = None
-
-                if not executor.is_package_running(pkg):
-                    reason = "process not running (crashed/closed)"
-                elif rejoin_interval > 0 and since_join >= rejoin_interval:
-                    reason = f"scheduled interval ({rejoin_interval:.0f}s) reached"
-                elif use_presence and tab.get("user_id") and since_join >= startup_grace:
-                    uid = int(tab["user_id"])
-                    if uid in presence_map:
-                        ptype = presence_map[uid]
-                        if ptype != 2:
-                            offline_strikes[pkg] = offline_strikes.get(pkg, 0) + 1
-                            log(
-                                f"{label}: presence={ptype} (not InGame), "
-                                f"strike {offline_strikes[pkg]}/{offline_strikes_limit}",
-                                "WARN",
-                            )
-                            if offline_strikes[pkg] >= offline_strikes_limit:
-                                reason = f"presence not InGame ({offline_strikes_limit} checks)"
-                        else:
-                            offline_strikes[pkg] = 0
-
+                reason = _evaluate_tab_health(
+                    executor=executor,
+                    tab=tab,
+                    idx=idx,
+                    now_mono=now_mono,
+                    last_join_mono=last_join_mono.get(pkg, 0.0),
+                    last_join_wall=last_join_wall.get(pkg, 0.0),
+                    startup_grace=startup_grace,
+                    rejoin_interval=rejoin_interval,
+                    use_app_logs=use_app_logs,
+                    use_presence=use_presence,
+                    presence_map=presence_map,
+                    ever_seen_ingame=ever_seen_ingame,
+                    offline_strikes=offline_strikes,
+                    offline_strikes_limit=offline_strikes_limit,
+                )
                 if reason:
-                    log(f"Rejoining {label} — reason: {reason}", "WARN")
-                    if join_single_tab(executor, tab, cfg):
-                        last_join_ts[pkg] = time.monotonic()
+                    rejoined_any = True
+                    log(f"{label}: {reason} -> đang tắt tab & bật lại SVV...", "WARN")
+                    executor.force_stop(pkg)
+                    time.sleep(post_stop_delay)
+                    relaunch_cfg = dict(cfg, force_stop_before_join=False)
+                    if join_single_tab(executor, tab, relaunch_cfg):
+                        last_join_mono[pkg] = time.monotonic()
+                        last_join_wall[pkg] = time.time()
+                        ever_seen_ingame[pkg] = False
                         offline_strikes[pkg] = 0
                     if launch_delay > 0:
                         time.sleep(launch_delay)
+
+            if not rejoined_any:
+                log(f"Đang quét {len(tabs)} tab: hoạt động bình thường.", "INFO")
     except KeyboardInterrupt:
         print()
-        log("Watchdog stopped by user.", "INFO")
+        log("Đã dừng Auto-Rejoin.", "INFO")
 
 
 # ---------------------------------------------------------------------------
