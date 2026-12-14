@@ -88,11 +88,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "post_stop_delay_sec": 1.5,
     "watchdog": {
         "check_interval_sec": 8.0,
-        "startup_grace_sec": 35.0,
+        "startup_grace_sec": 60.0,
         "rejoin_interval_sec": 0.0,  # 0 = disabled; >0 = periodic rejoin
         "check_presence_api": True,
         "check_app_logs": True,
-        "presence_offline_strikes": 2,
+        "presence_offline_strikes": 4,
     },
     "tabs": [],
 }
@@ -424,7 +424,10 @@ class AndroidExecutor:
 
     def run(self, shell_cmd: str, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
         argv = self.build_shell_argv(shell_cmd)
-        proc = subprocess.run(argv, **self._subprocess_kwargs(timeout))
+        try:
+            proc = subprocess.run(argv, **self._subprocess_kwargs(timeout))
+        except (OSError, subprocess.SubprocessError) as exc:
+            proc = subprocess.CompletedProcess(argv, 124, "", str(exc))
         restore_tty()
         return proc
 
@@ -515,14 +518,21 @@ class AndroidExecutor:
     def is_package_running(self, package: str) -> bool:
         """Return True if the package currently has a live process."""
         q_pkg = shlex.quote(package)
-        proc = self.run(f"pidof {q_pkg}")
-        if proc.returncode == 0 and proc.stdout.strip():
+        cmd = (
+            'PATH="$PATH:/system/bin:/system/xbin"; '
+            f"pidof {q_pkg} 2>/dev/null; "
+            "(ps -A -o NAME= 2>/dev/null || ps -A 2>/dev/null || ps 2>/dev/null)"
+        )
+        proc = self.run(cmd, timeout=10.0)
+        if proc.returncode == 124:
+            # Transient timeout running su/ps — do not falsely kill a healthy tab
             return True
-        # Fallback for devices where pidof does not match long package names
-        ps_proc = self.run(f"ps -A | grep -F -w {q_pkg}")
-        if ps_proc.returncode == 0:
-            for line in ps_proc.stdout.splitlines():
-                if package in line and "grep" not in line:
+        out = proc.stdout or ""
+        if not out.strip() and proc.returncode != 0:
+            return True
+        for line in out.splitlines():
+            for tok in line.split():
+                if tok == package or tok.startswith(package + ":"):
                     return True
         return False
 
@@ -1170,12 +1180,30 @@ DISCONNECT_LOG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+RECONNECT_LOG_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"Connection accepted", re.I),
+    re.compile(r"Joining game", re.I),
+    re.compile(r"Successfully connected", re.I),
+    re.compile(r"Entering game", re.I),
+    re.compile(r"Client:Connect\b", re.I),
+)
+
+
 def detect_disconnect_in_log_text(log_text: str) -> str | None:
-    """Return short reason string if Roblox log tail shows a disconnect/kick error."""
-    for pattern, reason in DISCONNECT_LOG_PATTERNS:
-        if pattern.search(log_text):
-            return reason
-    return None
+    """
+    Return short reason string if Roblox log tail ends in a disconnect/kick state.
+    If a subsequent connect/join line appears after a disconnect (e.g. teleport), returns None.
+    """
+    last_disconnect: str | None = None
+    for line in log_text.splitlines():
+        if any(p.search(line) for p in RECONNECT_LOG_PATTERNS):
+            last_disconnect = None
+            continue
+        for pattern, reason in DISCONNECT_LOG_PATTERNS:
+            if pattern.search(line):
+                last_disconnect = reason
+                break
+    return last_disconnect
 
 
 def fetch_roblox_presence(user_ids: list[int], timeout: float = 10.0) -> dict[int, int]:
@@ -1313,10 +1341,13 @@ def _evaluate_tab_health(
     since_join = now_mono - last_join_mono
 
     if not executor.is_package_running(pkg):
-        return "tab bị crash / đã tắt"
+        # Double-check briefly to avoid false crash triggers during activity transitions
+        time.sleep(1.5)
+        if not executor.is_package_running(pkg):
+            return "tab bị crash / đã tắt"
 
-    if use_app_logs and since_join >= 10.0:
-        log_reason = executor.check_tab_disconnect_log(pkg, last_join_wall + 5.0)
+    if use_app_logs and since_join >= startup_grace:
+        log_reason = executor.check_tab_disconnect_log(pkg, last_join_wall + 15.0)
         if log_reason:
             return f"dính lỗi disconnect ({log_reason})"
 
@@ -1365,11 +1396,11 @@ def watch_loop(executor: AndroidExecutor, cfg: dict[str, Any], join_on_start: bo
 
     wd = cfg.get("watchdog", {})
     check_interval = max(3.0, float(wd.get("check_interval_sec", 8.0)))
-    startup_grace = max(5.0, float(wd.get("startup_grace_sec", 35.0)))
+    startup_grace = max(5.0, float(wd.get("startup_grace_sec", 60.0)))
     rejoin_interval = max(0.0, float(wd.get("rejoin_interval_sec", 0.0)))
     use_presence = bool(wd.get("check_presence_api", True))
     use_app_logs = bool(wd.get("check_app_logs", True))
-    offline_strikes_limit = max(1, int(wd.get("presence_offline_strikes", 2)))
+    offline_strikes_limit = max(1, int(wd.get("presence_offline_strikes", 4)))
     launch_delay = max(0.0, float(cfg.get("launch_delay_sec", 5.0)))
     post_stop_delay = max(0.5, float(cfg.get("post_stop_delay_sec", 1.5)))
 
@@ -1391,8 +1422,8 @@ def watch_loop(executor: AndroidExecutor, cfg: dict[str, Any], join_on_start: bo
         for idx, tab in enumerate(tabs):
             pkg = tab["package"]
             if executor.is_package_running(pkg):
-                last_join_mono[pkg] = now_mono - startup_grace
-                last_join_wall[pkg] = now_wall - startup_grace
+                last_join_mono[pkg] = now_mono - (startup_grace / 2.0)
+                last_join_wall[pkg] = now_wall
             else:
                 if join_single_tab(executor, tab, cfg):
                     last_join_mono[pkg] = time.monotonic()
